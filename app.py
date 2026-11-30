@@ -1,12 +1,11 @@
-import os
 import json
 import re
-import urllib.request
 import urllib.parse
-import streamlit as st
+import urllib.request
 from dotenv import load_dotenv
-from groq import Groq
 from duckduckgo_search import DDGS
+from groq import Groq
+import streamlit as st
 from youtube_transcript_api import YouTubeTranscriptApi
 
 load_dotenv()
@@ -18,7 +17,7 @@ st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap');
     html, body, [class*="css"], .stMarkdown, .stButton, input, textarea {
-        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
+        font-family: 'Plus+Jakarta+Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
     }
     @keyframes slideUp {
         from { opacity: 0; transform: translateY(14px); }
@@ -119,11 +118,13 @@ st.markdown("""
 SYSTEM_PROMPT = (
     "Your name is Jenny. You are a fast, high-performance AI study assistant with live web search capabilities. "
     "STRICT RULE: Do NOT use any emojis anywhere in your output under any circumstances. "
-    "Keep responses clean, clear, well-structured, and strictly professional."
+    "Keep responses clean, clear, well-structured, concise, and strictly professional."
 )
 
 if "messages" not in st.session_state:
     st.session_state.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+if "study_notes" not in st.session_state:
+    st.session_state.study_notes = ""
 if "quiz_data" not in st.session_state:
     st.session_state.quiz_data = None
 if "flashcards_data" not in st.session_state:
@@ -132,178 +133,307 @@ if "card_index" not in st.session_state:
     st.session_state.card_index = 0
 if "show_answer" not in st.session_state:
     st.session_state.show_answer = False
+if "active_model" not in st.session_state:
+    st.session_state.active_model = "qwen/qwen3.8-27b"
+
+
+def show_api_error(err):
+    msg = str(err)
+    if "429" in msg or "rate_limit_exceeded" in msg:
+        st.error("Groq OTPM rate limit hit. Wait ~60 seconds or switch models in the sidebar.")
+    else:
+        st.error(f"Error: {msg}")
+
+
+def clean_json_output(raw_text):
+    cleaned = raw_text.strip()
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
+    if match:
+        cleaned = match.group(1).strip()
+    return cleaned
+
+
+def append_to_notes(new_section, title=None):
+    block = f"## {title}\n\n{new_section.strip()}" if title else new_section.strip()
+    if st.session_state.study_notes.strip():
+        st.session_state.study_notes = f"{st.session_state.study_notes.rstrip()}\n\n---\n\n{block}"
+    else:
+        st.session_state.study_notes = block
+
 
 def search_web(query):
     try:
         with DDGS() as ddgs:
-            results = [r for r in ddgs.text(query, max_results=3)]
+            results = [r for r in ddgs.text(query, max_results=2)]
             if results:
                 context = "Live Web Search Results:\n"
                 for r in results:
-                    context += f"- Title: {r.get('title')}\n  Snippet: {r.get('body')}\n  URL: {r.get('href')}\n"
+                    snippet = (r.get("body") or "")[:180]
+                    context += f"- {r.get('title')}: {snippet} ({r.get('href')})\n"
                 return context
     except Exception as e:
         print(f"Search error: {e}")
     return ""
+
 
 def extract_youtube_video_id(url):
     pattern = r'(?:v=|\/|youtu\.be\/)([a-zA-Z0-9_-]{11})'
     match = re.search(pattern, url)
     return match.group(1) if match else None
 
+
 def get_youtube_study_material(video_id, url):
     transcript_text = None
     try:
         transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
         for t in transcript_list:
-            if t.language_code.startswith('en'):
-                transcript_text = " ".join([x['text'] for x in t.fetch()])
+            if t.language_code.startswith("en"):
+                transcript_text = " ".join([x["text"] for x in t.fetch()])
                 break
         if not transcript_text:
             for t in transcript_list:
-                transcript_text = " ".join([x['text'] for x in t.fetch()])
+                transcript_text = " ".join([x["text"] for x in t.fetch()])
                 break
     except Exception as e:
         print(f"Transcript API skipped: {e}")
     if not transcript_text:
         try:
             oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url)}&format=json"
-            req = urllib.request.Request(oembed_url, headers={'User-Agent': 'Mozilla/5.0'})
+            req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req) as response:
                 data = json.loads(response.read().decode())
-                return f"YouTube Video Title: {data.get('title')}\nChannel: {data.get('author_name')}\nURL: {url}"
+                return (
+                    f"YouTube Video Title: {data.get('title')}\n"
+                    f"Channel: {data.get('author_name')}\n"
+                    f"URL: {url}"
+                )
         except Exception as oembed_err:
             print(f"oembed fallback error: {oembed_err}")
     return transcript_text
 
-def generate_interactive_quiz(topic, num_questions):
+
+def generate_structured_notes(source_text, source_label="Notes"):
     prompt = (
-        f"Create a {num_questions}-question multiple-choice quiz about: {topic}.\n"
+        f"Transform the following {source_label} into brief, structured study notes "
+        "with clear headings, short bullets, and key terms. Stay concise.\n"
+        "Do NOT include any emojis anywhere in the response.\n\n"
+        f"{source_text[:4500]}"
+    )
+    response = client.chat.completions.create(
+        model=st.session_state.active_model,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=500,
+        temperature=0.2,
+    )
+    return response.choices[0].message.content.strip()
+
+
+def generate_quiz_from_notes(notes_text, num_questions, focus_topic=""):
+    focus_line = f"Focus especially on: {focus_topic.strip()}.\n" if focus_topic.strip() else ""
+    prompt = (
+        f"Read the study notes below and create a {num_questions}-question multiple-choice quiz.\n"
+        f"{focus_line}"
+        "Keep every question, option, and explanation short.\n"
         "Do NOT include any emojis anywhere in the response.\n"
         "Return ONLY a raw JSON array of objects with NO markdown formatting, NO backticks, and NO code blocks.\n"
         "Each object must have these exact keys:\n"
         "- \"question\": string\n"
         "- \"options\": list of 4 strings\n"
         "- \"answer\": string (must match one of the options exactly)\n"
-        "- \"explanation\": string"
+        "- \"explanation\": string\n\n"
+        f"Study Notes:\n{notes_text[:4500]}"
     )
     try:
         response = client.chat.completions.create(
-            model="qwen/qwen3.8-27b",
+            model=st.session_state.active_model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=1200,
-            temperature=0.2
+            max_tokens=420,
+            temperature=0.2,
         )
-        content = response.choices[0].message.content.strip()
-        if content.startswith("```"):
-            content = content.split("\n", 1)[1]
-        if content.endswith("```"):
-            content = content.rsplit("\n", 1)[0]
-        return json.loads(content.strip())
+        content = clean_json_output(response.choices[0].message.content)
+        return json.loads(content)
     except Exception as e:
-        st.error(f"Failed to parse quiz data: {e}")
+        show_api_error(e)
         return None
 
-def generate_flashcards(topic, num_cards=5):
+
+def generate_flashcards_from_notes(notes_text, num_cards=4, focus_topic=""):
+    focus_line = f"Focus especially on: {focus_topic.strip()}.\n" if focus_topic.strip() else ""
     prompt = (
-        f"Create a deck of {num_cards} study flashcards about: {topic}.\n"
+        f"Read the study notes below and create a deck of {num_cards} short, high-yield flashcards.\n"
+        f"{focus_line}"
         "Do NOT include any emojis anywhere in the response.\n"
         "Return ONLY a raw JSON array of objects with NO markdown formatting, NO backticks, and NO code blocks.\n"
         "Each object must have these exact keys:\n"
         "- \"front\": string (Question or Concept)\n"
-        "- \"back\": string (Detailed Explanation or Answer)"
+        "- \"back\": string (Short Explanation or Answer)\n\n"
+        f"Study Notes:\n{notes_text[:4500]}"
     )
     try:
         response = client.chat.completions.create(
-            model="qwen/qwen3.8-27b",
+            model=st.session_state.active_model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=1000,
-            temperature=0.2
+            max_tokens=420,
+            temperature=0.2,
         )
-        content = response.choices[0].message.content.strip()
-        if content.startswith("```"):
-            content = content.split("\n", 1)[1]
-        if content.endswith("```"):
-            content = content.rsplit("\n", 1)[0]
-        return json.loads(content.strip())
+        content = clean_json_output(response.choices[0].message.content)
+        return json.loads(content)
     except Exception as e:
-        st.error(f"Failed to parse flashcard data: {e}")
+        show_api_error(e)
         return None
+
 
 with st.sidebar:
     st.markdown("<h2 style='margin-bottom:0; color: #f3f4f6;'>Jenny AI</h2>", unsafe_allow_html=True)
     st.caption("Advanced Study Engine")
     st.markdown("---")
-    st.subheader("Interactive Quiz Generator")
-    quiz_topic = st.text_input("Quiz Topic:", placeholder="e.g. Quantum Computing")
-    num_q = st.select_slider("Questions:", options=[3, 5, 10], value=5)
-    if st.button("Build Interactive Quiz"):
-        if quiz_topic.strip():
-            with st.spinner("Generating quiz..."):
-                quiz_json = generate_interactive_quiz(quiz_topic, num_q)
+    model_choice = st.selectbox(
+        "Groq Model:",
+        options=[
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+        ],
+        index=0,
+    )
+    st.session_state.active_model = model_choice
+    st.markdown("---")
+    st.subheader("Auto Quiz from Notes")
+    if st.session_state.study_notes.strip():
+        st.caption(f"Notes ready ({len(st.session_state.study_notes)} chars)")
+    else:
+        st.caption("Add notes in the Notes section to auto-generate.")
+    quiz_focus = st.text_input("Optional Quiz Focus:", placeholder="Leave blank to use all notes")
+    num_q = st.select_slider("Questions:", options=[3, 5], value=3)
+    if st.button("Generate Quiz from Notes"):
+        if st.session_state.study_notes.strip():
+            with st.spinner("Reading notes and generating quiz..."):
+                quiz_json = generate_quiz_from_notes(
+                    st.session_state.study_notes,
+                    num_questions=num_q,
+                    focus_topic=quiz_focus,
+                )
                 if quiz_json:
                     st.session_state.quiz_data = quiz_json
-                    st.success("Quiz loaded successfully.")
+                    st.success("Quiz generated from your notes.")
         else:
-            st.warning("Please enter a topic first.")
+            st.warning("Add or save some notes first so the quiz has material to read.")
     st.markdown("---")
-    st.subheader("Interactive Flashcards")
-    fc_topic = st.text_input("Flashcard Topic:", placeholder="e.g. Cell Biology")
-    if st.button("Build Flashcard Deck"):
-        if fc_topic.strip():
-            with st.spinner("Building flashcards..."):
-                fc_json = generate_flashcards(fc_topic)
+    st.subheader("Auto Flashcards from Notes")
+    num_cards = st.select_slider("Cards to Generate:", options=[3, 4, 6], value=4)
+    fc_focus = st.text_input("Optional Flashcard Focus:", placeholder="Leave blank to use all notes")
+    if st.button("Generate Flashcards from Notes"):
+        if st.session_state.study_notes.strip():
+            with st.spinner("Reading notes and generating flashcards..."):
+                fc_json = generate_flashcards_from_notes(
+                    st.session_state.study_notes,
+                    num_cards=num_cards,
+                    focus_topic=fc_focus,
+                )
                 if fc_json:
                     st.session_state.flashcards_data = fc_json
                     st.session_state.card_index = 0
                     st.session_state.show_answer = False
-                    st.success("Flashcards ready.")
+                    st.success("Flashcards generated from your notes.")
         else:
-            st.warning("Please enter a topic first.")
+            st.warning("Add or save some notes first so flashcards have material to read.")
     st.markdown("---")
     if st.button("Clear Workspace"):
         st.session_state.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        st.session_state.study_notes = ""
         st.session_state.quiz_data = None
         st.session_state.flashcards_data = None
         st.rerun()
 
 st.markdown("<div class='app-title'>Jenny AI Suite</div>", unsafe_allow_html=True)
-st.markdown("<div class='app-subtitle'>High-speed study companion with live web search, document digestion, YouTube notes, and interactive test suites.</div>", unsafe_allow_html=True)
+st.markdown(
+    "<div class='app-subtitle'>High-speed study companion with persistent notes, auto-quizzes, auto-flashcards, "
+    "live web search, and YouTube notes.</div>",
+    unsafe_allow_html=True,
+)
 
-with st.expander("Upload Notes or Process YouTube Link for Enhanced Study Notes"):
-    tab1, tab2 = st.tabs(["Upload Document / Raw Notes", "YouTube Video Link"])
-    with tab1:
+st.markdown("<div class='skeo-card'>", unsafe_allow_html=True)
+st.markdown("### Study Notes Workspace")
+notes_tab_edit, notes_tab_view, notes_tab_import = st.tabs([
+    "Edit / Write Notes",
+    "Rendered Notes View",
+    "Import File / YouTube to Notes",
+])
+
+with notes_tab_edit:
+    edited_notes = st.text_area(
+        "Your Saved Notes:",
+        value=st.session_state.study_notes,
+        height=240,
+        placeholder="Write or paste your study notes here. Both flashcards and quizzes read directly from this workspace.",
+    )
+    c_save, c_clear_notes = st.columns([1, 1])
+    with c_save:
+        if st.button("Save Notes"):
+            st.session_state.study_notes = edited_notes
+            st.success("Notes saved.")
+    with c_clear_notes:
+        if st.button("Clear Notes"):
+            st.session_state.study_notes = ""
+            st.rerun()
+    st.download_button(
+        label="Download Notes (.md)",
+        data=st.session_state.study_notes or "# Study Notes\n",
+        file_name="jenny_study_notes.md",
+        mime="text/markdown",
+    )
+
+with notes_tab_view:
+    if st.session_state.study_notes.strip():
+        st.markdown(st.session_state.study_notes)
+    else:
+        st.info("Your notes workspace is empty.")
+
+with notes_tab_import:
+    sub_doc, sub_yt = st.tabs(["Upload / Paste Raw Notes", "YouTube Video Link"])
+    with sub_doc:
         uploaded_file = st.file_uploader("Upload text or markdown notes:", type=["txt", "md"])
-        raw_text_notes = st.text_area("Or paste raw study notes directly:", height=100)
-        if st.button("Generate Enhanced Notes from Document"):
+        raw_text_notes = st.text_area("Or paste raw study notes directly:", height=110)
+        if st.button("Save & Polish into Notes"):
             text_content = ""
             if uploaded_file:
                 text_content = uploaded_file.read().decode("utf-8")
             elif raw_text_notes.strip():
                 text_content = raw_text_notes.strip()
             if text_content:
-                prompt = f"Analyze the following study notes and transform them into structured, comprehensive, high-yield study material with key takeaways and definitions:\n\n{text_content}"
-                st.session_state.messages.append({"role": "user", "content": prompt})
-                st.rerun()
+                try:
+                    with st.spinner("Structuring notes..."):
+                        structured = generate_structured_notes(text_content, source_label="raw study notes")
+                        append_to_notes(structured, title="Structured Study Notes")
+                    st.success("Added structured notes to your Notes workspace.")
+                    st.rerun()
+                except Exception as e:
+                    show_api_error(e)
             else:
                 st.warning("Please upload or paste notes first.")
-    with tab2:
+    with sub_yt:
         yt_url = st.text_input("Paste YouTube Video URL:")
-        if st.button("Process YouTube Video"):
+        if st.button("Extract Video & Save to Notes"):
             if yt_url.strip():
                 v_id = extract_youtube_video_id(yt_url)
                 if v_id:
-                    with st.spinner("Processing video content and generating study notes..."):
-                        material = get_youtube_study_material(v_id, yt_url)
-                        if material:
-                            trimmed_material = material[:12000]
-                            prompt = f"Here is the data extracted from a study video link. Analyze it, break down the core concepts, provide detailed explanations, and create clean, high-yield study notes:\n\n{trimmed_material}"
-                            st.session_state.messages.append({"role": "user", "content": prompt})
-                            st.rerun()
-                        else:
-                            st.error("Could not fetch information for this video. Try a different video link.")
+                    try:
+                        with st.spinner("Processing video and writing to Notes..."):
+                            material = get_youtube_study_material(v_id, yt_url)
+                            if material:
+                                structured_yt = generate_structured_notes(
+                                    material, source_label="YouTube video transcript/info"
+                                )
+                                append_to_notes(structured_yt, title=f"Video Notes ({v_id})")
+                                st.success("Video notes saved to your Notes workspace.")
+                                st.rerun()
+                            else:
+                                st.error("Could not fetch information for this video.")
+                    except Exception as e:
+                        show_api_error(e)
                 else:
                     st.error("Invalid YouTube URL format.")
+st.markdown("</div>", unsafe_allow_html=True)
 
 if st.session_state.flashcards_data:
     st.markdown("<div class='skeo-card'>", unsafe_allow_html=True)
@@ -313,9 +443,15 @@ if st.session_state.flashcards_data:
     card = st.session_state.flashcards_data[current_idx]
     st.caption(f"Card {current_idx + 1} of {total_cards}")
     if not st.session_state.show_answer:
-        st.markdown(f"<div class='flashcard-box'><h4 style='color:#94a3b8;'>QUESTION</h4><h3>{card['front']}</h3></div>", unsafe_allow_html=True)
+        st.markdown(
+            f"<div class='flashcard-box'><h4 style='color:#94a3b8;'>QUESTION</h4><h3>{card['front']}</h3></div>",
+            unsafe_allow_html=True,
+        )
     else:
-        st.markdown(f"<div class='flashcard-box'><h4 style='color:#818cf8;'>ANSWER</h4><h3>{card['back']}</h3></div>", unsafe_allow_html=True)
+        st.markdown(
+            f"<div class='flashcard-box'><h4 style='color:#818cf8;'>ANSWER</h4><h3>{card['back']}</h3></div>",
+            unsafe_allow_html=True,
+        )
     col1, col2, col3 = st.columns([1, 1, 1])
     with col1:
         if st.button("Previous Card") and current_idx > 0:
@@ -344,25 +480,25 @@ if st.session_state.quiz_data:
         for idx, q in enumerate(st.session_state.quiz_data):
             st.markdown(f"**Q{idx+1}: {q['question']}**")
             user_answers[idx] = st.radio(
-                f"Select answer for Question {idx+1}:", 
-                q["options"], 
+                f"Select answer for Question {idx+1}:",
+                q["options"],
                 key=f"q_{idx}",
-                label_visibility="collapsed"
+                label_visibility="collapsed",
             )
             st.markdown("<br>", unsafe_allow_html=True)
-        submitted = st.form_submit_button("Submit and Grade Answers")        
+        submitted = st.form_submit_button("Submit and Grade Answers")
         if submitted:
             score = 0
             total = len(st.session_state.quiz_data)
             for idx, q in enumerate(st.session_state.quiz_data):
                 selected = user_answers[idx]
-                correct = q["answer"]  
+                correct = q["answer"]
                 if selected == correct:
                     score += 1
                     st.success(f"Q{idx+1}: Correct. ({selected})")
                 else:
                     st.error(f"Q{idx+1}: Incorrect. Your pick: {selected} | Correct: {correct}")
-                st.info(f"Explanation: {q['explanation']}")          
+                st.info(f"Explanation: {q['explanation']}")
             st.markdown(f"### Final Score: {score} / {total}")
     if st.button("Close Quiz Window"):
         st.session_state.quiz_data = None
@@ -370,11 +506,16 @@ if st.session_state.quiz_data:
     st.markdown("</div>", unsafe_allow_html=True)
 
 st.markdown("### Live Assistant Chat")
-for message in st.session_state.messages:
+for idx, message in enumerate(st.session_state.messages):
     if message["role"] == "system":
         continue
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
+        if message["role"] == "assistant":
+            if st.button("Save Reply to Notes", key=f"save_msg_{idx}"):
+                append_to_notes(message["content"], title="Assistant Summary")
+                st.success("Saved reply to your Notes workspace.")
+                st.rerun()
 
 if prompt := st.chat_input("Ask Jenny anything or request study help..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
@@ -383,22 +524,38 @@ if prompt := st.chat_input("Ask Jenny anything or request study help..."):
     with st.chat_message("assistant"):
         response_placeholder = st.empty()
         full_response = ""
+        finish_reason = None
         try:
             search_context = search_web(prompt)
-            api_messages = list(st.session_state.messages)
+            recent_history = st.session_state.messages[-5:]
+            api_messages = list(recent_history)
+            if st.session_state.study_notes.strip():
+                api_messages.insert(
+                    -1,
+                    {
+                        "role": "system",
+                        "content": f"Active Study Notes:\n{st.session_state.study_notes[:2500]}",
+                    },
+                )
             if search_context:
                 api_messages.insert(-1, {"role": "system", "content": search_context})
             completion = client.chat.completions.create(
-                model="qwen/qwen3.8-27b",
+                model=st.session_state.active_model,
                 messages=api_messages,
-                max_tokens=800,
-                stream=True
+                max_tokens=450,
+                stream=True,
             )
             for chunk in completion:
-                content = chunk.choices[0].delta.content or ""
+                choice = chunk.choices[0]
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+                content = choice.delta.content or ""
                 full_response += content
                 response_placeholder.markdown(full_response + "▌")
+            if finish_reason == "length":
+                full_response += "\n\n*(Response hit the output limit—type 'continue' to finish the rest.)*"
             response_placeholder.markdown(full_response)
             st.session_state.messages.append({"role": "assistant", "content": full_response})
+            st.rerun()
         except Exception as e:
-            st.error(f"Error: {e}")
+            show_api_error(e)
