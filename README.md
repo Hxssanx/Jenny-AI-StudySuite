@@ -13,7 +13,7 @@ uhh so i made this ai study app cause of a hackathon that ended up ghosting me. 
 - groq api (qwen model)
 - python stuff
 
-## how to run it cuz idk why you'd want to
+## how to run it
 1. clone this repo
 2. install the stuff:
    ```bash
@@ -26,4 +26,8 @@ uhh so i made this ai study app cause of a hackathon that ended up ghosting me. 
 4. run it:
    ```bash
    streamlit run app.py
+   ```
+   or
+   ```bash
+   py -m streamlit run app.py
    ```
