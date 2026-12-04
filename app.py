@@ -145,12 +145,32 @@ def show_api_error(err):
         st.error(f"Error: {msg}")
 
 
-def clean_json_output(raw_text):
+def parse_json_array(raw_text):
     cleaned = raw_text.strip()
-    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
-    if match:
-        cleaned = match.group(1).strip()
-    return cleaned
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    start = cleaned.find("[")
+    end = cleaned.rfind("]")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+
+    cleaned = re.sub(r",\s*([\]}])", r"\1", cleaned)
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        parsed = json.loads(cleaned, strict=False)
+
+    if isinstance(parsed, dict):
+        for val in parsed.values():
+            if isinstance(val, list):
+                return val
+        raise ValueError("Expected a JSON list of items.")
+    if not isinstance(parsed, list):
+        raise ValueError("Model did not return a JSON array.")
+    return parsed
 
 
 def append_to_notes(new_section, title=None):
@@ -217,12 +237,12 @@ def generate_structured_notes(source_text, source_label="Notes"):
         f"Transform the following {source_label} into brief, structured study notes "
         "with clear headings, short bullets, and key terms. Stay concise.\n"
         "Do NOT include any emojis anywhere in the response.\n\n"
-        f"{source_text[:4500]}"
+        f"{source_text[:6000]}"
     )
     response = client.chat.completions.create(
         model=st.session_state.active_model,
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=500,
+        max_tokens=800,
         temperature=0.2,
     )
     return response.choices[0].message.content.strip()
@@ -230,28 +250,30 @@ def generate_structured_notes(source_text, source_label="Notes"):
 
 def generate_quiz_from_notes(notes_text, num_questions, focus_topic=""):
     focus_line = f"Focus especially on: {focus_topic.strip()}.\n" if focus_topic.strip() else ""
+    max_out = min(4096, max(600, num_questions * 140))
     prompt = (
         f"Read the study notes below and create a {num_questions}-question multiple-choice quiz.\n"
         f"{focus_line}"
-        "Keep every question, option, and explanation short.\n"
+        "Keep every question, option, and explanation concise so nothing gets cut off.\n"
+        "Avoid unescaped double quotes inside strings; use single quotes if needed.\n"
         "Do NOT include any emojis anywhere in the response.\n"
-        "Return ONLY a raw JSON array of objects with NO markdown formatting, NO backticks, and NO code blocks.\n"
+        "Return ONLY a valid raw JSON array of objects with NO markdown formatting, NO backticks, and NO code blocks.\n"
         "Each object must have these exact keys:\n"
         "- \"question\": string\n"
         "- \"options\": list of 4 strings\n"
         "- \"answer\": string (must match one of the options exactly)\n"
         "- \"explanation\": string\n\n"
-        f"Study Notes:\n{notes_text[:4500]}"
+        f"Study Notes:\n{notes_text[:6000]}"
     )
     try:
         response = client.chat.completions.create(
             model=st.session_state.active_model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=420,
+            max_tokens=max_out,
             temperature=0.2,
         )
-        content = clean_json_output(response.choices[0].message.content)
-        return json.loads(content)
+        raw_content = response.choices[0].message.content or ""
+        return parse_json_array(raw_content)
     except Exception as e:
         show_api_error(e)
         return None
@@ -259,25 +281,27 @@ def generate_quiz_from_notes(notes_text, num_questions, focus_topic=""):
 
 def generate_flashcards_from_notes(notes_text, num_cards=4, focus_topic=""):
     focus_line = f"Focus especially on: {focus_topic.strip()}.\n" if focus_topic.strip() else ""
+    max_out = min(4096, max(500, num_cards * 95))
     prompt = (
         f"Read the study notes below and create a deck of {num_cards} short, high-yield flashcards.\n"
         f"{focus_line}"
+        "Avoid unescaped double quotes inside strings; use single quotes if needed.\n"
         "Do NOT include any emojis anywhere in the response.\n"
-        "Return ONLY a raw JSON array of objects with NO markdown formatting, NO backticks, and NO code blocks.\n"
+        "Return ONLY a valid raw JSON array of objects with NO markdown formatting, NO backticks, and NO code blocks.\n"
         "Each object must have these exact keys:\n"
         "- \"front\": string (Question or Concept)\n"
         "- \"back\": string (Short Explanation or Answer)\n\n"
-        f"Study Notes:\n{notes_text[:4500]}"
+        f"Study Notes:\n{notes_text[:6000]}"
     )
     try:
         response = client.chat.completions.create(
             model=st.session_state.active_model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=420,
+            max_tokens=max_out,
             temperature=0.2,
         )
-        content = clean_json_output(response.choices[0].message.content)
-        return json.loads(content)
+        raw_content = response.choices[0].message.content or ""
+        return parse_json_array(raw_content)
     except Exception as e:
         show_api_error(e)
         return None
@@ -304,37 +328,37 @@ with st.sidebar:
     else:
         st.caption("Add notes in the Notes section to auto-generate.")
     quiz_focus = st.text_input("Optional Quiz Focus:", placeholder="Leave blank to use all notes")
-    num_q = st.select_slider("Questions:", options=[3, 5], value=3)
+    num_q = st.number_input("Number of Questions:", min_value=1, max_value=30, value=5, step=1)
     if st.button("Generate Quiz from Notes"):
         if st.session_state.study_notes.strip():
-            with st.spinner("Reading notes and generating quiz..."):
+            with st.spinner(f"Reading notes and generating {int(num_q)} questions..."):
                 quiz_json = generate_quiz_from_notes(
                     st.session_state.study_notes,
-                    num_questions=num_q,
+                    num_questions=int(num_q),
                     focus_topic=quiz_focus,
                 )
                 if quiz_json:
                     st.session_state.quiz_data = quiz_json
-                    st.success("Quiz generated from your notes.")
+                    st.success(f"Generated {len(quiz_json)} quiz questions from your notes.")
         else:
             st.warning("Add or save some notes first so the quiz has material to read.")
     st.markdown("---")
     st.subheader("Auto Flashcards from Notes")
-    num_cards = st.select_slider("Cards to Generate:", options=[3, 4, 6], value=4)
+    num_cards = st.number_input("Number of Flashcards:", min_value=1, max_value=40, value=6, step=1)
     fc_focus = st.text_input("Optional Flashcard Focus:", placeholder="Leave blank to use all notes")
     if st.button("Generate Flashcards from Notes"):
         if st.session_state.study_notes.strip():
-            with st.spinner("Reading notes and generating flashcards..."):
+            with st.spinner(f"Reading notes and generating {int(num_cards)} flashcards..."):
                 fc_json = generate_flashcards_from_notes(
                     st.session_state.study_notes,
-                    num_cards=num_cards,
+                    num_cards=int(num_cards),
                     focus_topic=fc_focus,
                 )
                 if fc_json:
                     st.session_state.flashcards_data = fc_json
                     st.session_state.card_index = 0
                     st.session_state.show_answer = False
-                    st.success("Flashcards generated from your notes.")
+                    st.success(f"Generated {len(fc_json)} flashcards from your notes.")
         else:
             st.warning("Add or save some notes first so flashcards have material to read.")
     st.markdown("---")
